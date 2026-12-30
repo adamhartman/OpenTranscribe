@@ -231,3 +231,108 @@ def test_create_for_user_propagates_a_blocked_gladia_base_url(monkeypatch):
 
     with pytest.raises(ASRConfigurationError, match="not a permitted outbound target"):
         ASRProviderFactory.create_for_user(user_id=1, db=db)
+
+
+# ---------------------------------------------------------------------------------------
+# OpenAI base_url forwarding (fork patch) — the same bug shape as #594, one provider later:
+# create_from_config always took and forwarded base_url, but OpenAIASRProvider never
+# consumed it, so the openai SDK client could only ever reach api.openai.com. The fork
+# wires UserASRSettings.base_url (and OPENAI_ASR_BASE_URL) into the SDK client with the
+# same SSRF guard Gladia uses, letting the provider target a self-hosted
+# OpenAI-compatible server (Speaches, a local CTranslate2/ROCm engine).
+# ---------------------------------------------------------------------------------------
+
+
+def _openai_cfg(**overrides):
+    """A stored OpenAI config row with an encrypted API key."""
+    base = {
+        "id": 11,
+        "provider": "openai",
+        "model_name": "whisper-1",
+        "base_url": None,
+        "region": None,
+        "api_key": encrypt_api_key("OPENAI-KEY"),
+        "access_key_id": None,
+        "is_active": True,
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def test_create_from_db_config_forwards_openai_base_url(monkeypatch):
+    from app.core.config import settings
+    from app.services.asr.openai_provider import OpenAIASRProvider
+
+    monkeypatch.setattr(settings, "ASR_ALLOW_PRIVATE_ENDPOINTS", True, raising=False)
+
+    provider = ASRProviderFactory.create_from_db_config(
+        _openai_cfg(base_url="http://127.0.0.1:8300/v1")
+    )
+
+    assert isinstance(provider, OpenAIASRProvider)
+    assert provider._base_url == "http://127.0.0.1:8300/v1"
+
+
+def test_openai_config_with_no_base_url_falls_back_to_sdk_default(monkeypatch):
+    monkeypatch.delenv("OPENAI_ASR_BASE_URL", raising=False)
+
+    provider = ASRProviderFactory.create_from_db_config(_openai_cfg(base_url=None))
+
+    assert provider._base_url is None
+
+
+def test_openai_env_base_url_applies_without_a_stored_one(monkeypatch):
+    from app.core.config import settings
+    from app.services.asr.openai_provider import OpenAIASRProvider
+
+    monkeypatch.setattr(settings, "ASR_ALLOW_PRIVATE_ENDPOINTS", True, raising=False)
+    monkeypatch.setenv("OPENAI_ASR_BASE_URL", "http://192.168.10.5:8300/v1")
+
+    provider = ASRProviderFactory.create_from_db_config(_openai_cfg(base_url=None))
+
+    assert isinstance(provider, OpenAIASRProvider)
+    assert provider._base_url == "http://192.168.10.5:8300/v1"
+
+
+def test_create_for_user_matches_test_connection_openai_base_url(monkeypatch):
+    """The job path and the saved-config test path must resolve the identical base_url —
+    same invariant as the Gladia test above."""
+    from app.core.config import settings
+    from app.services.asr.openai_provider import OpenAIASRProvider
+
+    monkeypatch.setattr(settings, "ASR_ALLOW_PRIVATE_ENDPOINTS", True, raising=False)
+
+    cfg = _openai_cfg(base_url="http://127.0.0.1:8300/v1")
+    db = _FakeDB(setting=SimpleNamespace(setting_value="11"), cfg=cfg)
+
+    job_provider = ASRProviderFactory.create_for_user(user_id=1, db=db)
+    test_provider = ASRProviderFactory.create_from_db_config(cfg)
+
+    assert isinstance(job_provider, OpenAIASRProvider)
+    assert isinstance(test_provider, OpenAIASRProvider)
+    assert job_provider._base_url == test_provider._base_url == "http://127.0.0.1:8300/v1"
+
+
+def test_create_for_user_propagates_a_blocked_openai_base_url(monkeypatch):
+    """A blocked base_url must propagate out of create_for_user rather than silently
+    degrade to local — same deliberate-refusal distinction as the Gladia test."""
+    from app.core.exceptions import ASRConfigurationError
+
+    cfg = _openai_cfg(base_url="http://127.0.0.1:8300/v1")
+    db = _FakeDB(setting=SimpleNamespace(setting_value="11"), cfg=cfg)
+
+    with pytest.raises(ASRConfigurationError, match="not a permitted outbound target"):
+        ASRProviderFactory.create_for_user(user_id=1, db=db)
+
+
+def test_openai_metadata_address_blocked_even_with_private_endpoints_allowed(monkeypatch):
+    """Cloud metadata addresses are refused regardless of ASR_ALLOW_PRIVATE_ENDPOINTS."""
+    from app.core.config import settings
+    from app.core.exceptions import ASRConfigurationError
+
+    monkeypatch.setattr(settings, "ASR_ALLOW_PRIVATE_ENDPOINTS", True, raising=False)
+
+    with pytest.raises(ASRConfigurationError):
+        ASRProviderFactory.create_from_db_config(
+            _openai_cfg(base_url="http://169.254.169.254/latest/meta-data")
+        )

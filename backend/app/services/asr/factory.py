@@ -204,7 +204,13 @@ ASR_PROVIDER_CATALOG: dict = {
         "display_name": "OpenAI",
         "requires_api_key": True,
         "requires_region": False,
-        "supports_custom_url": False,
+        # True since the fork's base_url patch: OpenAIASRProvider._resolve_base_url
+        # forwards UserASRSettings.base_url (and OPENAI_ASR_BASE_URL) into the
+        # openai SDK client, guarded by ASR_ALLOW_PRIVATE_ENDPOINTS — the same
+        # wiring issue #594 added for Gladia. This lets the provider target any
+        # OpenAI-compatible server (self-hosted Speaches, a local CTranslate2/ROCm
+        # engine), not just api.openai.com.
+        "supports_custom_url": True,
         "supports_diarization": False,
         "speaker_count_hints": [],
         # gpt-4o-transcribe / gpt-4o-mini-transcribe (and any model not listed) are asked

@@ -36,6 +36,8 @@ import os
 import time
 from collections.abc import Callable
 
+from app.core.exceptions import ASRConfigurationError
+
 from .base import ASRProvider
 from .base import normalize_speaker_label
 from .types import ASRConfig
@@ -47,9 +49,60 @@ _MAX_MB = 25
 
 
 class OpenAIASRProvider(ASRProvider):
-    def __init__(self, api_key: str, model_name: str = "gpt-4o-transcribe"):
+    def __init__(self, api_key: str, model_name: str = "gpt-4o-transcribe", base_url: str | None = None):
         self._api_key = api_key
         self._model_name = model_name
+        self._base_url = self._resolve_base_url(base_url)
+
+    @staticmethod
+    def _resolve_base_url(configured_base_url: str | None) -> str | None:
+        """Resolve the OpenAI-compatible API base URL, guarded against SSRF.
+
+        Mirrors ``GladiaProvider._resolve_base_url`` (issue #594): an explicit
+        ``base_url`` — normally ``UserASRSettings.base_url``, threaded through
+        ``ASRProviderFactory.create_from_config`` — beats the deployment-level
+        ``OPENAI_ASR_BASE_URL`` env var, which beats the real OpenAI API.
+
+        A non-None result lets this provider target any OpenAI-compatible server
+        (e.g. a self-hosted Speaches or a local CTranslate2/ROCm engine) instead
+        of only api.openai.com. Private/loopback/RFC1918 targets are refused
+        unless ``ASR_ALLOW_PRIVATE_ENDPOINTS=true``; metadata addresses are
+        refused even then (see ``app/utils/url_validation.py``).
+
+        Returns:
+            The resolved base URL, or ``None`` to use the SDK default
+            (api.openai.com).
+
+        Raises:
+            ASRConfigurationError: The resolved base URL is not a permitted
+                outbound target. Raised at construction time so a bad config
+                fails fast instead of surfacing inside a Celery task.
+        """
+        candidate = (configured_base_url or os.environ.get("OPENAI_ASR_BASE_URL") or "").strip()
+        if not candidate:
+            return None
+        candidate = candidate.rstrip("/")
+
+        from app.core.config import settings as _settings
+        from app.utils.url_validation import is_safe_url
+
+        safe, reason = is_safe_url(candidate, allow_private=_settings.ASR_ALLOW_PRIVATE_ENDPOINTS)
+        if not safe:
+            logger.warning("Refusing OpenAI base_url %r: %s", candidate, reason)
+            raise ASRConfigurationError(
+                "The configured OpenAI base URL is not a permitted outbound target. It "
+                "must be a publicly reachable http(s) address. Set "
+                "ASR_ALLOW_PRIVATE_ENDPOINTS=true to allow a self-hosted endpoint on a "
+                "private network."
+            )
+        return candidate
+
+    def _client_kwargs(self) -> dict:
+        """Keyword args for constructing the ``openai.OpenAI`` client."""
+        kwargs: dict = {"api_key": self._api_key}
+        if self._base_url:
+            kwargs["base_url"] = self._base_url
+        return kwargs
 
     @property
     def provider_name(self) -> str:
@@ -74,7 +127,7 @@ class OpenAIASRProvider(ASRProvider):
         except ImportError:
             return False, "openai not installed. Run: pip install openai", 0.0
         try:
-            OpenAI(api_key=self._api_key).models.list()
+            OpenAI(**self._client_kwargs()).models.list()
             ms = (time.time() - start) * 1000
             return True, "OpenAI connection successful", ms
         except Exception as e:
@@ -114,7 +167,7 @@ class OpenAIASRProvider(ASRProvider):
             config.translate_to_english,
         )
 
-        client = OpenAI(api_key=self._api_key)
+        client = OpenAI(**self._client_kwargs())
         lang = None if config.language == "auto" else config.language
 
         if progress_callback:
